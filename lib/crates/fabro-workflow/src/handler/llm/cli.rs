@@ -538,7 +538,22 @@ impl CodergenBackend for AgentCliBackend {
             AgentCli::Codex => CliAgentKind::Codex,
             AgentCli::Gemini => CliAgentKind::Gemini,
         };
-        let mut launch_env = if let Some(resolver) = &self.resolver {
+
+        // When the node opts into CLI-managed auth, fabro skips its own
+        // credential resolution entirely and trusts the CLI's local auth state
+        // (e.g. ~/.claude/ for a claude.ai subscription, ~/.codex/ for codex
+        // OAuth). This is the right posture when the user has logged into the
+        // CLI directly and does not want fabro to inject an API key.
+        let cli_managed_auth = node.auth() == Some("cli-managed");
+
+        let mut launch_env = if cli_managed_auth {
+            tracing::info!(
+                node_id = %node.id,
+                provider = %provider,
+                "auth=cli-managed: skipping credential resolution; CLI manages its own auth"
+            );
+            HashMap::new()
+        } else if let Some(resolver) = &self.resolver {
             let resolved = resolver
                 .resolve(provider, CredentialUsage::CliAgent(cli_agent))
                 .await
@@ -576,6 +591,15 @@ impl CodergenBackend for AgentCliBackend {
         // Also write env file as fallback for commands that source it (e.g. ensure_cli
         // PATH)
         let mut env_lines: Vec<String> = vec!["export PATH=\"$HOME/.local/bin:$PATH\"".to_string()];
+        // In cli-managed mode, actively unset the provider's API key env vars
+        // so an inherited value from the parent shell can't pre-empt the CLI's
+        // own auth (claude prefers ANTHROPIC_API_KEY over its OAuth/session
+        // when both are present).
+        if cli_managed_auth {
+            for name in provider.api_key_env_vars() {
+                env_lines.push(format!("unset {name}"));
+            }
+        }
         env_lines.extend(
             launch_env
                 .iter()
@@ -1197,6 +1221,22 @@ mod tests {
         node.attrs
             .insert("backend".to_string(), AttrValue::String("cli".to_string()));
         assert_eq!(node.backend(), Some("cli"));
+    }
+
+    #[test]
+    fn node_auth_returns_none_by_default() {
+        let node = Node::new("test");
+        assert_eq!(node.auth(), None);
+    }
+
+    #[test]
+    fn node_auth_returns_cli_managed_when_set() {
+        let mut node = Node::new("test");
+        node.attrs.insert(
+            "auth".to_string(),
+            AttrValue::String("cli-managed".to_string()),
+        );
+        assert_eq!(node.auth(), Some("cli-managed"));
     }
 
     // -- Cycle 6: backend in stylesheet (tested in stylesheet.rs) --
